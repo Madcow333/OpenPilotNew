@@ -113,11 +113,7 @@ That keeps future installs compatible with this hardware.
 ## Related Docs
 
 * `docs/how-to/disable-driver-monitoring-openpilot.md`
-<<<<<<< HEAD
   Exact DMS-disable and required cloud-disable patch that was applied successfully, plus the verified bundle install flow.
-=======
-  Exact DMS-disable and cloud-disable patch that was applied successfully, plus the verified bundle install flow.
->>>>>>> 93b08f14f (Document future install workflow)
 * `docs/how-to/connect-to-comma.md`
   ADB and SSH setup details.
 
