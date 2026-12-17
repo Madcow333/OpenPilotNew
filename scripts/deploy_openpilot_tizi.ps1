@@ -300,28 +300,52 @@ If that happens, disconnect the USB data cable, boot the comma on power only, th
 "@
 }
 
+function Invoke-DeviceShellScript {
+  param(
+    [Parameter(Mandatory = $true)][string]$ScriptText,
+    [string]$RemotePath = "/data/fork-manager-device-script.sh"
+  )
+  $localPath = Join-Path ([IO.Path]::GetTempPath()) ("fork-manager-device-script-" + [guid]::NewGuid().ToString("N") + ".sh")
+  try {
+    [IO.File]::WriteAllText($localPath, $ScriptText.Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
+    Invoke-Adb -Arguments @("push", $localPath, $RemotePath) -TimeoutSeconds $AdbPushTimeoutSeconds
+    Invoke-Adb -Arguments @("shell", "sh", $RemotePath) -TimeoutSeconds $AdbRestartTimeoutSeconds
+  } finally {
+    Remove-Item -LiteralPath $localPath -Force -ErrorAction SilentlyContinue
+  }
+}
+
 function Start-InstalledSoftware {
   $deviceStartScript = @'
 set -e
-pkill -9 -f 'launch_chffrplus.sh|system/manager/manager.py|./manager.py|system.updated.updated|selfdrive.pandad.pandad|./pandad|selfdrive.ui.ui|system/ui/text.py|spinner.py|build.py|starpilot\.|the_pond|device_syncd|mapd_wrapper|starpilot_process|galaxy' || true
+pkill -9 -f '[l]aunch_chffrplus.sh|system/manager/[m]anager.py|\./[m]anager.py|system\.updated\.[u]pdated|selfdrive\.pandad\.[p]andad|\./[p]andad|selfdrive\.[u]i\.ui|openpilot\.selfdrive\.[u]i\.ui|system/ui/[t]ext.py|[s]pinner.py|[b]uild.py|[s]tarpilot\.|[s]unnylink|the_[p]ond|[d]evice_syncd|[m]apd_wrapper|[s]tarpilot_process|[g]alaxy|system\.[h]ardware|[c]amerad|[m]odeld' || true
+sleep 1
+rm -f /dev/shm/msgq_*
 rm -f /tmp/fork-switch-launch.log
+if systemctl list-unit-files comma.service >/dev/null 2>&1; then
+  systemctl restart comma.service || systemctl start comma.service || true
+  sleep 2
+  if systemctl is-active --quiet comma.service; then
+    exit 0
+  fi
+fi
 sudo -u comma bash -lc 'cd __DEVICE_PATH__ && nohup ./launch_openpilot.sh >/tmp/fork-switch-launch.log 2>&1 &'
 '@
 
   $deviceStartScript = $deviceStartScript.Replace("__DEVICE_PATH__", $DevicePath)
-  Invoke-Adb -Arguments @("shell", "sh", "-c", $deviceStartScript) -TimeoutSeconds $AdbRestartTimeoutSeconds
+  Invoke-DeviceShellScript -ScriptText $deviceStartScript -RemotePath "/data/fork-manager-start-software.sh"
 }
 
 function Wait-ForSoftwareReady {
   param([int]$TimeoutSeconds = 180, [int]$HoldSeconds = 60)
 
   return Wait-ForkManagerSustainedHealth -GetProcessList {
-    Get-AdbOutput -Arguments @("shell", "sh", "-c", "pgrep -af 'manager.py|selfdrive.ui.ui|selfdrive.pandad.pandad|./pandad' || true") -TimeoutSeconds $AdbProbeTimeoutSeconds
+    Get-AdbOutput -Arguments @("shell", "ps", "-ww", "-eo", "args") -TimeoutSeconds $AdbProbeTimeoutSeconds
   } -Patterns @{
-    manager = "manager\.py"
-    ui = "selfdrive\.ui\.ui"
-    pandad = "pandad"
-  } -ErrorPattern "text\.py" -StartupTimeoutSeconds $TimeoutSeconds -HoldSeconds $HoldSeconds
+    manager = "(?m)^python3 \./manager\.py\r?$"
+    ui = "(?m)^(openpilot\.)?selfdrive\.ui\.ui\r?$"
+    pandad = "(?m)^((openpilot\.)?selfdrive\.pandad\.pandad|\./pandad)\r?$"
+  } -ErrorPattern "(?m)^(openpilot\.)?system\.ui\.text\r?$" -StartupTimeoutSeconds $TimeoutSeconds -HoldSeconds $HoldSeconds
 }
 
 function Get-DevicePandaCounts {
@@ -390,6 +414,34 @@ if (-not (Test-Path -LiteralPath $blobHooks)) {
 Assert-ForkManagerHelpersPresent
 if (Test-Path -LiteralPath $adbSessionHelper) {
   . $adbSessionHelper
+  # Shared adb_session.ps1 overwrites Invoke-Adb with a different signature that
+  # requires -AdbPath. Re-bind this script's bounded wrappers.
+  function Invoke-Adb {
+    param(
+      [Parameter(Mandatory = $true)]
+      [string[]]$Arguments,
+      [int]$TimeoutSeconds = $AdbCommandTimeoutSeconds
+    )
+
+    $result = Invoke-AdbProcess -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
+    if ($result.Stdout -and $result.Stdout.Trim()) {
+      Write-Host $result.Stdout.TrimEnd()
+    }
+    if ($result.Stderr -and $result.Stderr.Trim()) {
+      Write-Host $result.Stderr.TrimEnd()
+    }
+  }
+
+  function Get-AdbOutput {
+    param(
+      [Parameter(Mandatory = $true)]
+      [string[]]$Arguments,
+      [int]$TimeoutSeconds = $AdbCommandTimeoutSeconds
+    )
+
+    $result = Invoke-AdbProcess -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
+    return $result.Stdout.Trim()
+  }
 } else {
   Write-Warning "Shared ADB session helper missing: $adbSessionHelper"
 }
@@ -460,22 +512,30 @@ if ($InstallerRemote -notin $remotes) {
   Invoke-Git -Arguments @("remote", "set-url", $InstallerRemote, $InstallerRepo)
 }
 
-Write-Step "Fetching installer branch metadata"
-Invoke-Git -Arguments @("fetch", $InstallerRemote, $InstallerBranch)
-
-if (-not $AllowAnyBase) {
-  $mergeBaseOk = & git merge-base --is-ancestor "refs/remotes/$InstallerRemote/$InstallerBranch" "HEAD"
+if (-not $SkipPush) {
+  $hasInstallerBranch = $false
+  $lsRemote = & git ls-remote --heads $InstallerRemote "refs/heads/$InstallerBranch"
   if ($LASTEXITCODE -ne 0) {
-    throw @"
+    throw "git ls-remote --heads $InstallerRemote refs/heads/$InstallerBranch failed with exit code $LASTEXITCODE"
+  }
+  if (($lsRemote | Out-String).Trim()) {
+    Write-Step "Fetching installer branch metadata"
+    Invoke-Git -Arguments @("fetch", "--no-tags", $InstallerRemote, "+refs/heads/${InstallerBranch}:refs/remotes/${InstallerRemote}/${InstallerBranch}")
+    $hasInstallerBranch = $true
+  }
+
+  if (-not ($AllowAnyBase -or $ForcePush) -and $hasInstallerBranch) {
+    $mergeBaseOk = & git merge-base --is-ancestor "refs/remotes/$InstallerRemote/$InstallerBranch" "HEAD"
+    if ($LASTEXITCODE -ne 0) {
+      throw @"
 HEAD is not based on $InstallerRemote/$InstallerBranch.
 
 This device flow expects a TIZI-safe branch derived from $InstallerRemote/$InstallerBranch.
-Check out the installer branch first, or rerun with -AllowAnyBase if you really want to override that guard.
+Check out the installer branch first, or rerun with -AllowAnyBase (or -ForcePush) if you really want to override that guard.
 "@
+    }
   }
-}
 
-if (-not $SkipPush) {
   Write-Step "Pushing $headCommitShort to $InstallerRemote/$InstallerBranch"
   $pushArgs = @("push", $InstallerRemote, "HEAD:refs/heads/$InstallerBranch")
   if ($ForcePush) {
